@@ -2,16 +2,20 @@ import { ATTR_PARAM } from "./attribution-params";
 
 /**
  * Atribución en el navegador (página pública de reserva), según la «Atribución común de
- * la suite» (CONVERSIONES 1.3 / LEADS 1.2).
+ * la suite» (CONVERSIONES 1.5 / LEADS 1.4).
  *
  * De dónde sale:
  *  1. Embebida: `pc_attr` en la URL, que pone embed.js con los datos de la web que embebe
- *     (su URL, su referrer, sus UTM o los de su cookie `ips_utm`, y `first_touch_at`).
- *  2. Enlace directo: los `utm_*` de la propia URL; si no hay, los de la cookie `ips_utm` de
- *     calendars360.ai. La cookie se escribe solo si no existe y nunca se sobrescribe.
+ *     (su URL, su referrer, sus UTM o los de su cookie `ips_utm`, y `first_touch_at`). Esa
+ *     cookie es del dominio del negocio (regla 5) y la atribución que trae sí vale.
+ *  2. Enlace directo: solo los `utm_*` de la propia URL. calendars360.ai sirve a más de un
+ *     negocio, así que aquí la cookie `ips_utm` NO se lee ni se escribe (regla 7, ficha
+ *     CB-11) y `first_touch_at` va `null`. Si el navegador conserva la cookie de versiones
+ *     anteriores, se borra sin leerla.
  * `captured_at` aquí es orientativo: el servidor lo fija al instante de la reserva.
- * Se guarda en sessionStorage para no perderla al navegar entre pantallas; una visita con
- * UTM sustituye a una sin UTM, nunca al revés.
+ * Se guarda en sessionStorage para no perderla al navegar entre pantallas, en una clave
+ * por negocio: lo capturado en la página de un negocio nunca pasa a la de otro. Una visita
+ * con UTM sustituye a una sin UTM, nunca al revés.
  */
 export type ClientAttribution = {
   page_url: string | null;
@@ -22,7 +26,8 @@ export type ClientAttribution = {
 };
 
 const KEYS = ["source", "medium", "campaign", "content", "term"] as const;
-const STORE = "pc_attribution";
+/** Clave antigua, común a todos los negocios: ya no se lee; se borra si sigue ahí. */
+const LEGACY_STORE = "pc_attribution";
 const COOKIE = "ips_utm";
 
 const hasUtm = (a: ClientAttribution | null) => !!a && KEYS.some((k) => a.utm?.[k]);
@@ -40,29 +45,34 @@ export function isoWithOffset(d = new Date()) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}${sign}${p(Math.floor(o / 60))}:${p(o % 60)}`;
 }
 
-type CookieValue = { utm: ClientAttribution["utm"]; captured_at: string | null };
-
-/** Lee `ips_utm`: formato `{utm, captured_at}` y el plano antiguo del widget 1.1.0. */
-function readCookie(): CookieValue | null {
+/**
+ * Clave de sessionStorage del negocio de esta página: el primer tramo de la ruta
+ * (`/<negocio>/<servicio>`). Sin tramo reconocible no se guarda nada.
+ */
+function storeKey(): string | null {
   try {
-    const m = document.cookie.match(/(?:^|; )ips_utm=([^;]*)/);
-    if (!m) return null;
-    const v = JSON.parse(decodeURIComponent(m[1])) as Record<string, unknown>;
-    if (!v || typeof v !== "object") return null;
-    const src = (v.utm && typeof v.utm === "object" ? v.utm : v) as Record<string, unknown>;
-    const utm = Object.fromEntries(KEYS.map((k) => [k, clean(src[k] ?? src[`utm_${k}`])])) as ClientAttribution["utm"];
-    return { utm, captured_at: typeof v.captured_at === "string" ? v.captured_at : null };
+    const slug = decodeURIComponent(window.location.pathname.split("/")[1] ?? "").trim().toLowerCase();
+    return slug ? `pc_attribution:${slug}` : null;
   } catch {
     return null;
   }
 }
 
-function writeCookie(value: CookieValue) {
+/**
+ * Regla 7: en este dominio la cookie `ips_utm` no se usa. Se borra, sin leerla, la que
+ * hayan dejado versiones anteriores, igual que la clave de sesión común a todos los negocios.
+ */
+function dropSharedState() {
   try {
     const secure = window.location.protocol === "https:" ? "; Secure" : "";
-    document.cookie = `${COOKIE}=${encodeURIComponent(JSON.stringify(value))}; max-age=2592000; path=/; SameSite=Lax${secure}`;
+    document.cookie = `${COOKIE}=; max-age=0; path=/; SameSite=Lax${secure}`;
   } catch {
-    /* cookies bloqueadas: se sigue sin primer contacto */
+    /* cookies bloqueadas: no hay nada que borrar */
+  }
+  try {
+    sessionStorage.removeItem(LEGACY_STORE);
+  } catch {
+    /* almacenamiento bloqueado */
   }
 }
 
@@ -104,31 +114,21 @@ function fromEmbed(params: URLSearchParams): ClientAttribution | null {
 }
 
 function fromDirectVisit(params: URLSearchParams): ClientAttribution {
-  const now = isoWithOffset();
-  let utm = Object.fromEntries(KEYS.map((k) => [k, clean(params.get(`utm_${k}`))])) as ClientAttribution["utm"];
-  const fromUrl = KEYS.some((k) => utm[k]);
-  let cookie = readCookie();
-  if (fromUrl) {
-    // Primer contacto: se escribe solo si no existe; unos UTM en la URL mandan en esta visita.
-    if (!cookie) {
-      cookie = { utm, captured_at: now };
-      writeCookie(cookie);
-    }
-  } else if (cookie) {
-    utm = cookie.utm;
-  }
+  // Solo los UTM de la URL de esta visita; sin cookie no hay primer contacto (regla 7).
+  const utm = Object.fromEntries(KEYS.map((k) => [k, clean(params.get(`utm_${k}`))])) as ClientAttribution["utm"];
   return {
     page_url: publicUrl(window.location.href),
     referrer: document.referrer || null,
     utm,
-    captured_at: now,
-    first_touch_at: cookie?.captured_at ?? null,
+    captured_at: isoWithOffset(),
+    first_touch_at: null,
   };
 }
 
 function readStored(): ClientAttribution | null {
   try {
-    const v = sessionStorage.getItem(STORE);
+    const key = storeKey();
+    const v = key ? sessionStorage.getItem(key) : null;
     return v ? (JSON.parse(v) as ClientAttribution) : null;
   } catch {
     return null;
@@ -138,12 +138,14 @@ function readStored(): ClientAttribution | null {
 /** Llamar al cargar la página de reserva. Devuelve la atribución vigente. */
 export function captureAttribution(): ClientAttribution | null {
   try {
+    dropSharedState();
     const params = new URLSearchParams(window.location.search);
     const fresh = fromEmbed(params) ?? fromDirectVisit(params);
     const stored = readStored();
     const chosen = stored && !hasUtm(fresh) && hasUtm(stored) ? stored : fresh;
     try {
-      sessionStorage.setItem(STORE, JSON.stringify(chosen));
+      const key = storeKey();
+      if (key) sessionStorage.setItem(key, JSON.stringify(chosen));
     } catch {
       /* navegación privada o almacenamiento bloqueado: se usa en memoria */
     }

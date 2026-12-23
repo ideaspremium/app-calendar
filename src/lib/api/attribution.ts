@@ -9,7 +9,8 @@ import { ApiError } from "./http";
  * - Valores UTM con trim(), sin cambiar mayúsculas, recortados a 200; vacío → null.
  *   Xtrategy360 compara en minúsculas al atribuir.
  * - `captured_at` = creación de la reserva y `first_touch_at` = primer contacto de la
- *   cookie `ips_utm` (Atribución común de la suite, CONVERSIONES 1.3 / LEADS 1.2).
+ *   cookie `ips_utm` (Atribución común de la suite, CONVERSIONES 1.5 / LEADS 1.4). La cookie
+ *   solo existe en la web del negocio (embed.js); en calendars360.ai no se usa (regla 7).
  */
 export type Attribution = {
   page_url: string | null;
@@ -17,7 +18,7 @@ export type Attribution = {
   utm: { source: string | null; medium: string | null; campaign: string | null; content: string | null; term: string | null };
   /** Instante del evento: la creación de la reserva (CONVERSIONES 1.3). Con desfase explícito. */
   captured_at: string;
-  /** Primer contacto con UTM en ese dominio (cookie `ips_utm`); null si no había cookie. */
+  /** Primer contacto con UTM en ese dominio (cookie `ips_utm`); null si no había cookie o no se usa (regla 7). */
   first_touch_at: string | null;
 };
 
